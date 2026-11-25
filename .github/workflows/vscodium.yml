@@ -1,0 +1,202 @@
+name: Build VSCodium AppImage
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "VSCodium version to build (optional; e.g. 1.143.17232)"
+        required: false
+        type: string
+        default: ""
+      rebuild:
+        description: "Rebuild and replace assets when the release already exists"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vscodium-appimage-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Release x86_64 AppImage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Resolve version & release state
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$INPUT_VERSION" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION="$(gh api repos/VSCodium/vscodium/releases/latest --jq '.tag_name')"
+            VERSION="${VERSION#v}"
+          fi
+
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "Invalid VSCodium version: $VERSION" >&2
+            exit 1
+          }
+
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            RELEASE_EXISTS=true
+            if [[ "$REBUILD" != "true" ]]; then
+              echo "Release $VERSION already exists. Skipping."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Existing release $VERSION will be updated."
+          else
+            RELEASE_EXISTS=false
+          fi
+
+          {
+            echo "skip=false"
+            echo "version=$VERSION"
+            echo "release_exists=$RELEASE_EXISTS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup FUSE & appimagetool
+        id: tools
+        if: steps.source.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3 libfuse2t64
+          sudo modprobe fuse || true
+          [[ -c /dev/fuse ]] || { echo "FUSE unavailable: /dev/fuse missing." >&2; exit 1; }
+          [[ -r /dev/fuse && -w /dev/fuse ]] || sudo chmod 0666 /dev/fuse
+          command -v fusermount >/dev/null 2>&1 || sudo ln -s "$(command -v fusermount3)" /usr/local/bin/fusermount
+
+          RUNTIME_DIR="${RUNNER_TEMP}/xdg-runtime"
+          install -d -m 0700 "$RUNTIME_DIR"
+          echo "XDG_RUNTIME_DIR=$RUNTIME_DIR" >> "$GITHUB_ENV"
+
+          TOOL_TAG="$(gh api repos/pkgforge-dev/appimagetool/releases/latest --jq '.tag_name')"
+          BIN_DIR="${RUNNER_TEMP}/bin"
+          mkdir -p "$BIN_DIR"
+
+          gh release download "$TOOL_TAG" \
+            --repo pkgforge-dev/appimagetool \
+            --pattern appimagetool-x86_64-linux \
+            --dir "$RUNNER_TEMP"
+
+          install -m 0755 "${RUNNER_TEMP}/appimagetool-x86_64-linux" "${BIN_DIR}/appimagetool"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          echo "appimagetool_version=$("${BIN_DIR}/appimagetool" --version)" >> "$GITHUB_OUTPUT"
+
+      - name: Build AppImage
+        if: steps.source.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          DEB="${RUNNER_TEMP}/codium_${VERSION}_amd64.deb"
+          APPDIR="${RUNNER_TEMP}/AppDir"
+          DIST="${GITHUB_WORKSPACE}/dist"
+          PROFILE="${RUNNER_TEMP}/codium-${VERSION}.dwarfsprofile"
+
+          curl -fLsS --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 30 \
+            -o "$DEB" \
+            "https://github.com/VSCodium/vscodium/releases/download/${VERSION}/codium_${VERSION}_amd64.deb"
+
+          rm -rf "$APPDIR" "$DIST"
+          mkdir -p "$APPDIR" "$DIST"
+          dpkg-deb --extract "$DEB" "$APPDIR"
+
+          chmod +x "${APPDIR}/usr/share/codium/bin/codium"
+
+          awk '
+            /^Exec=/ { sub(/^Exec=[^[:space:]]+/, "Exec=AppRun"); has_exec = 1 }
+            /^TryExec=/ { $0 = "TryExec=AppRun" }
+            /^Icon=/ { $0 = "Icon=codium"; has_icon = 1 }
+            /^Path=/ { next }
+            { print }
+            END { if (!has_exec || !has_icon) exit 1 }
+          ' "${APPDIR}/usr/share/applications/com.visualstudio.CodeOSS.desktop" > "${APPDIR}/codium.desktop"
+
+          install -m 0644 "${APPDIR}/usr/share/pixmaps/vscodium.png" "${APPDIR}/codium.png"
+          ln -s codium.png "${APPDIR}/.DirIcon"
+
+          cat > "${APPDIR}/AppRun" <<'EOF'
+          #!/bin/sh
+          set -eu
+          APPDIR="${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
+          export APPDIR
+          exec "$APPDIR/usr/share/codium/bin/codium" "$@"
+          EOF
+          chmod 0755 "${APPDIR}/AppRun"
+
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          REPO="${GITHUB_REPOSITORY#*/}"
+          UPDATE_INFO="gh-releases-zsync|${OWNER}|${REPO}|latest|*-x86_64.AppImage.zsync"
+
+          APPIMAGE_ARCH=x86_64 ARCH=x86_64 VERSION="$VERSION" \
+            appimagetool \
+              --optimize-launch \
+              --profile-timeout 45 \
+              --dwarfs-profile "$PROFILE" \
+              --update-info "$UPDATE_INFO" \
+              "$APPDIR" \
+              --output "$DIST"
+
+          shopt -s nullglob
+          APPIMAGES=("$DIST"/*.AppImage)
+          ZSYNCS=("$DIST"/*.AppImage.zsync)
+          [[ "${#APPIMAGES[@]}" -eq 1 && "${#ZSYNCS[@]}" -eq 1 && -s "${DIST}/appinfo" && -s "$PROFILE" ]]
+
+          (
+            cd "$DIST"
+            sha256sum "$(basename "${APPIMAGES[0]}")" "$(basename "${ZSYNCS[0]}")" appinfo > SHA256SUMS
+          )
+
+      - name: Publish GitHub Release
+        if: steps.source.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.source.outputs.version }}
+          RELEASE_EXISTS: ${{ steps.source.outputs.release_exists }}
+          APPIMAGETOOL_VERSION: ${{ steps.tools.outputs.appimagetool_version }}
+        run: |
+          set -euo pipefail
+
+          DIST="${GITHUB_WORKSPACE}/dist"
+          TITLE="VSCodium ${VERSION} — DWARFS AppImage"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+
+          cat > "$NOTES_FILE" <<EOF
+          Built from the upstream VSCodium ${VERSION} AMD64 Debian package.
+
+          - DWARFS compression with launch-profile optimization.
+          - Built using pkgforge-dev/appimagetool ${APPIMAGETOOL_VERSION}.
+          - Includes the AppImage, zsync metadata, appinfo, and SHA-256 checksums.
+          EOF
+
+          shopt -s nullglob
+          ASSETS=("$DIST"/*)
+
+          if [[ "$RELEASE_EXISTS" == "true" ]]; then
+            gh release upload "$VERSION" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$VERSION" --title "$TITLE" --notes-file "$NOTES_FILE" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$VERSION" "${ASSETS[@]}" \
+              --target "${{ github.sha }}" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --repo "$GITHUB_REPOSITORY"
+          fi
